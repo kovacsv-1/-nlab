@@ -1,9 +1,12 @@
 using UnityEngine;
+using Unity.Profiling;
 using System.Collections.Generic;
 using System;
 
 public class SweptTraces : MonoBehaviour
 {
+    static readonly ProfilerMarker pointInsideMarker = new ProfilerMarker("SweptTraces.GJKPointInside");
+    static readonly ProfilerMarker sweptIntersectsMarker = new ProfilerMarker("SweptTraces.GJKSweptIntersects");
     // minkowski sum and GJK as explained here:
     // https://www.youtube.com/watch?v=Qupqu1xe7Io
     // well optimized, but doesn't give closest points/normals, currently used for double-checking boxcast results
@@ -65,6 +68,7 @@ public class SweptTraces : MonoBehaviour
 
     public bool GJKPointInside(MeshCollider mesh, Vector3 playerHalfExtents, Vector3 playerPos)
     {
+        using var _ = pointInsideMarker.Auto();
         //random support point
         Vector3 dir = Vector3.one;
         Vector3 S = SupportMinkowskiDiff(dir, mesh, playerHalfExtents, playerPos);
@@ -90,6 +94,7 @@ public class SweptTraces : MonoBehaviour
 
     public bool GJKSweptIntersects(MeshCollider mesh, Vector3 playerHalfExtents, Vector3 playerPos, Vector3 wishMove)
     {
+        using var _ = sweptIntersectsMarker.Auto();
         //random support point
         Vector3 dir = Vector3.one;
         Vector3 S = SupportSweptMinkowskiDiff(dir, mesh, playerHalfExtents, playerPos, wishMove);

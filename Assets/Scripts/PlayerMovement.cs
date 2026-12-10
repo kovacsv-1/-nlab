@@ -1,8 +1,24 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
+using Unity.Profiling;
 using UnityEngine;
+
+public struct MovementTick
+{
+    public Vector3 position;
+    public Vector3 velocity;
+    public Vector3 delta;
+    public float clip;
+    public float minFraction;
+    public float unstuck;
+    public bool grounded;
+    public bool groundChanged;
+    public double fixedMs;
+    public double collisionMs;
+}
 
 public class PlayerMovement : MonoBehaviour
 {
@@ -20,6 +36,21 @@ public class PlayerMovement : MonoBehaviour
     public LayerMask colliderMask;
     public LayerMask waterMask;
     public LayerMask triggerMask;
+    // Benchmark switch. False keeps the PhysX cast/overlap hit and skips the GJK filter, shape cast and EPA.
+    public bool useGjk = true;
+    public bool recordTicks;
+    public readonly System.Collections.Generic.List<MovementTick> recordedTicks = new System.Collections.Generic.List<MovementTick>(8);
+
+    float tickClip;
+    float tickMinFraction = 1f;
+    float tickUnstuck;
+    long tickCollisionTicks;
+
+    static readonly ProfilerMarker fixedUpdateMarker = new ProfilerMarker("PlayerMovement.FixedUpdate");
+    static readonly ProfilerMarker sweptTraceMarker = new ProfilerMarker("PlayerMovement.SweptTrace");
+    static readonly ProfilerMarker groundCheckMarker = new ProfilerMarker("PlayerMovement.GroundCheck");
+    static readonly ProfilerMarker unsweptTraceMarker = new ProfilerMarker("PlayerMovement.UnsweptTrace");
+    static readonly ProfilerMarker getUnstuckMarker = new ProfilerMarker("PlayerMovement.GetUnstuck");
 
     private SweptTraces tracer;
     private GJKClosest gjkClosest;
@@ -80,18 +111,33 @@ public class PlayerMovement : MonoBehaviour
     // FixedUpdate is called once per tick
     void FixedUpdate()
     {
+        using var _ = fixedUpdateMarker.Auto();
+        long fixedStart = recordTicks ? Stopwatch.GetTimestamp() : 0;
+        tickClip = 0f;
+        tickMinFraction = 1f;
+        tickUnstuck = 0f;
+        tickCollisionTicks = 0;
+        GameObject groundAtStart = ground;
         if (jumpLockOut < playerVariables.jumpLockOutLength)
         {
             jumpLockOut++;
         }
-        Vector3 newPos = this.gameObject.transform.position;
+        Vector3 startPos = this.gameObject.transform.position;
+        Vector3 newPos = startPos;
         EvaluateWater();
 
         //  1. If stuck, attempt to find free space and skip to step 14,
-        if (UnsweptTrace(newPos))
+        long stamp = TickStamp();
+        bool stuck = UnsweptTrace(newPos);
+        AddCollisionTime(stamp);
+        if (stuck)
         {
             //TODO: attempt to find free space
+            Vector3 unstuckFrom = newPos;
+            stamp = TickStamp();
             newPos = GetUnstuck(newPos);
+            AddCollisionTime(stamp);
+            tickUnstuck = (newPos - unstuckFrom).magnitude;
         }
         else //if stuck
         {
@@ -134,15 +180,21 @@ public class PlayerMovement : MonoBehaviour
             Accelerate();
 
             //  9. Movement and collisions,
+            stamp = TickStamp();
             newPos = Move(4, Time.fixedDeltaTime, newPos);
+            AddCollisionTime(stamp);
             if (ground != null && waterLevel < 2)
             {
+                stamp = TickStamp();
                 newPos = GroundCheck(newPos, playerVariables.maxStepHeight + playerVariables.groundExtention * 1.1f); // * 1.079925477505f); //step down (yes, this is stupid, but I already have it implemented, so it should be fine)
+                AddCollisionTime(stamp);
             }
             //handle step up on collision, step down at the end of frame
 
             // 10. Check for ground to stand on,
+            stamp = TickStamp();
             newPos = GroundCheck(newPos, playerVariables.groundingHeight);
+            AddCollisionTime(stamp);
 
             // 11. Apply other half of gravity,
             AddHalfGravity();
@@ -159,7 +211,9 @@ public class PlayerMovement : MonoBehaviour
         } //if stuck in step 1., skip to step 14.
 
         // 14. Check for triggers to activate,
+        stamp = TickStamp();
         newPos = HandleTriggers(newPos); //todo make triggers have different effects
+        AddCollisionTime(stamp);
 
         // 15. Update bounding box,
         transform.position = newPos;
@@ -176,6 +230,41 @@ public class PlayerMovement : MonoBehaviour
         StepRockets(newPos);
 
         jumping = false; //reset jump input, will be set to true again if the player presses the jump button before the next FixedUpdate
+        if (recordTicks)
+        {
+            double toMs = 1000.0 / Stopwatch.Frequency;
+            recordedTicks.Add(new MovementTick
+            {
+                position = newPos,
+                velocity = velocity,
+                delta = newPos - startPos,
+                clip = tickClip,
+                minFraction = tickMinFraction,
+                unstuck = tickUnstuck,
+                grounded = ground != null,
+                groundChanged = ground != groundAtStart,
+                fixedMs = (Stopwatch.GetTimestamp() - fixedStart) * toMs,
+                collisionMs = tickCollisionTicks * toMs
+            });
+        }
+    }
+
+    long TickStamp()
+    {
+        return recordTicks ? Stopwatch.GetTimestamp() : 0;
+    }
+
+    void AddCollisionTime(long stamp)
+    {
+        if (recordTicks)
+            tickCollisionTicks += Stopwatch.GetTimestamp() - stamp;
+    }
+
+    void NoteClip(float completed, float wishLen)
+    {
+        tickClip += (1f - completed) * wishLen;
+        if (completed < tickMinFraction)
+            tickMinFraction = completed;
     }
 
     // Update is called once per frame
@@ -438,6 +527,7 @@ public class PlayerMovement : MonoBehaviour
 
     Vector3 GroundCheck(Vector3 pos, float checkDist)
     {
+        using var _ = groundCheckMarker.Auto();
         Vector3 ret = pos;
         float groundYVel = 0f;
 
@@ -470,9 +560,14 @@ public class PlayerMovement : MonoBehaviour
         foreach (RaycastHit hit in hits)
         {
             float dot = Vector3.Dot(hit.normal, Vector3.up);
-            MeshCollider other = colliderResolver.ResolveCollider(hit.collider);
-            if (hit.distance <= minDistance && tracer.GJKSweptIntersects(other, playerBounds() * 0.5f, pos, Vector3.down * checkDist)
-                /*&& !tracer.GJKSweptIntersects(other, playerBounds() * 0.5f, pos, Vector3.down * 0f)*/) //crouch; getcomponent, all colliders are meshcolliders, this should be faster
+            bool gjkOk = true;
+            if (useGjk)
+            {
+                MeshCollider other = colliderResolver.ResolveCollider(hit.collider);
+                gjkOk = tracer.GJKSweptIntersects(other, playerBounds() * 0.5f, pos, Vector3.down * checkDist)
+                    /*&& !tracer.GJKSweptIntersects(other, playerBounds() * 0.5f, pos, Vector3.down * 0f)*/; //crouch; getcomponent, all colliders are meshcolliders, this should be faster
+            }
+            if (hit.distance <= minDistance && gjkOk)
             {   //should really gjkshapecast for exact results, just the bpxcast often allows you to jump on walls, as it has an extention, and when close you get a 0 distance upwards facing hit
                 groundNormal = Vector3.up;
                 found = null;
@@ -505,12 +600,15 @@ public class PlayerMovement : MonoBehaviour
     //these are weird, so wallbugs (along other things) behave similiarly to the source/quake engine's bsp collision (TODO: actually copy it in more detail)
     bool UnsweptTrace(Vector3 pos)
     {
+        using var _ = unsweptTraceMarker.Auto();
         Collider[] colliders = Physics.OverlapBox(
             pos,
             playerBounds() * 0.5f, //surfaceextention?, crouch?
             Quaternion.identity,
             colliderMask
         );
+        if (!useGjk)
+            return colliders.Length > 0;
         for (int i = 0; i < colliders.Length; ++i) //check for intersects in GJK algorithm
         {
             if (tracer.GJKPointInside(colliderResolver.ResolveCollider(colliders[i]), playerBounds() * 0.5f, pos)) //crouch; getcomponent, all colliders are meshcolliders, this should be faster
@@ -523,25 +621,29 @@ public class PlayerMovement : MonoBehaviour
 
     Vector3 GetUnstuck(Vector3 pos)
     {
+        using var _ = getUnstuckMarker.Auto();
         Vector3 he = playerBounds() * 0.5f;
 
-        for (int iter = 0; iter < 8; ++iter)
+        if (useGjk)
         {
-            Collider[] cols = Physics.OverlapBox(pos, he, Quaternion.identity, colliderMask);
-            bool moved = false;
-            for (int i = 0; i < cols.Length; ++i)
+            for (int iter = 0; iter < 8; ++iter)
             {
-                Vector3 mtv;
-                if (gjkClosest.ComputeMTV(colliderResolver.ResolveCollider(cols[i]), he, pos, out mtv))
+                Collider[] cols = Physics.OverlapBox(pos, he, Quaternion.identity, colliderMask);
+                bool moved = false;
+                for (int i = 0; i < cols.Length; ++i)
                 {
-                    pos += mtv + mtv.normalized * playerVariables.surfaceExtention;
-                    moved = true;
+                    Vector3 mtv;
+                    if (gjkClosest.ComputeMTV(colliderResolver.ResolveCollider(cols[i]), he, pos, out mtv))
+                    {
+                        pos += mtv + mtv.normalized * playerVariables.surfaceExtention;
+                        moved = true;
+                    }
                 }
+                if (!moved || !UnsweptTrace(pos)) return pos;
             }
-            if (!moved || !UnsweptTrace(pos)) return pos;
         }
 
-        // fallback: the old brute force search
+        // PhysX-only runs have no MTV, so they start here. Hybrid runs reach this after eight failed EPA pushes.
         for (int i = -2; i < 3; ++i)
             for (int e = -2; e < 3; ++e)
                 for (int f = -2; f < 3; ++f)
@@ -555,6 +657,7 @@ public class PlayerMovement : MonoBehaviour
     //this is weird, has 2 version for leaves and brushes respectively: a <= b and a - b <= 0, so there are some rounding disagreements, causing bugs, which, for now, I will not replicate
     float SweptTrace(Vector3 startPos, Vector3 wishPos, out RaycastHit hit, out GameObject collidedObject)
     {
+        using var _ = sweptTraceMarker.Auto();
         Vector3 wishmove = wishPos - startPos;
         float wishdist = wishmove.magnitude;
         Vector3 wishdir = wishmove.normalized;
@@ -581,6 +684,12 @@ public class PlayerMovement : MonoBehaviour
 
         //sort hits by distance, with bad slopes and directions 0-distance hits are actually either wrong or at a different distance, so we cannot just keep the first one
         Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+        if (!useGjk)
+        {
+            hit = hits[0];
+            collidedObject = hit.collider.gameObject;
+            return Mathf.Clamp01(hit.distance / wishdist);
+        }
         List<ColDist> collidedWith = new List<ColDist>();
 
         for (int i = 0; i < hits.Length; ++i)
@@ -664,6 +773,8 @@ public class PlayerMovement : MonoBehaviour
         Vector3 wishpos = startPos + velocity * timeLeft;
         RaycastHit hit;
         float completed = SweptTrace(startPos, wishpos, out hit, out dummyObject);
+        if (completed < 1f)
+            NoteClip(completed, (wishpos - startPos).magnitude);
         if (completed >= 1.0f)
         {
             return startPos + Max(new Vector3(0f, 0f, 0f), (wishpos - startPos) + playerVariables.surfaceExtention * hit.normal, (wishpos - startPos).normalized);
@@ -838,12 +949,16 @@ public class PlayerMovement : MonoBehaviour
 
     bool CheckWaterAtPoint(Vector3 point)
     {
+        // GJK confirms a point. Without it the query itself is a small box, so the player-sized broadphase does not count as immersion.
+        Vector3 extents = useGjk ? playerBounds() * 0.5f : new Vector3(0.5f, 0.5f, 0.5f);
         Collider[] colliders = Physics.OverlapBox(
             point,
-            playerBounds() * 0.5f, //surfaceextention?, crouch?
+            extents,
             Quaternion.identity,
             waterMask
         );
+        if (!useGjk)
+            return colliders.Length > 0;
         for (int i = 0; i < colliders.Length; ++i) //check for intersects in GJK algorithm
         {
             if (tracer.GJKPointInside(waterResolver.ResolveCollider(colliders[i]), new Vector3(0f, 0f, 0f), point))
@@ -863,6 +978,8 @@ public class PlayerMovement : MonoBehaviour
             Quaternion.identity,
             triggerMask
         );
+        if (!useGjk)
+            return colliders.Length > 0 ? ret : pos;
         for (int i = 0; i < colliders.Length; ++i) //check for intersects in GJK algorithm
         {
             if (tracer.GJKPointInside(triggerResolver.ResolveCollider(colliders[i]), playerBounds() * 0.5f, pos))
@@ -897,6 +1014,23 @@ public class PlayerMovement : MonoBehaviour
         fire2ButtonHeld = fire2Held;
         horizontalInput = horizontal;
         verticalInput = vertical;
+    }
+
+    public void ResetSimulation()
+    {
+        velocity = Vector3.zero;
+        ground = null;
+        groundNormal = Vector3.up;
+        isCrouching = false;
+        jumping = false;
+        currentCrouchFrame = 0;
+        usedAirCrouches = 0;
+        usedMidAirJumps = 0;
+        jumpLockOut = 0;
+        waterLevel = 0;
+        camY = 0f;
+        SetInputs(false, false, false, false, false, 0f, 0f);
+        recordedTicks.Clear();
     }
 
     public void AddRocket(GameObject rocket)

@@ -1,3 +1,4 @@
+using Unity.Profiling;
 using UnityEngine;
 
 public struct GJKHit
@@ -20,6 +21,10 @@ public struct GJKHit
 // Assumption: every MeshCollider is CONVEX (GJK only sees the convex hull of the vertices).
 public class GJKClosest : MonoBehaviour
 {
+    static readonly ProfilerMarker shapeCastMarker = new ProfilerMarker("GJKClosest.GJKShapeCast");
+    static readonly ProfilerMarker distanceMarker = new ProfilerMarker("GJKClosest.Distance");
+    static readonly ProfilerMarker mtvMarker = new ProfilerMarker("GJKClosest.ComputeMTV");
+
     const int   MAX_GJK_ITER    = 64;
     const int   MAX_CAST_ITER   = 32;
     const float OVERLAP_DIST_SQ = 1e-10f;  // |p|^2 below this counts as touching/overlapping
@@ -92,6 +97,7 @@ public class GJKClosest : MonoBehaviour
     // distance 0 for any touching surface, which is what glued the player to floors and walls).
     public GJKHit GJKShapeCast(MeshCollider mesh, Vector3 playerHalfExtents, Vector3 startPos, Vector3 wishMove)
     {
+        using var _ = shapeCastMarker.Auto();
         GJKHit ret = new GJKHit();
         float wishDist = wishMove.magnitude;
         ret.distance = wishDist;
@@ -158,6 +164,7 @@ public class GJKClosest : MonoBehaviour
     // Minimum translation vector that pushes the player out of the mesh.
     public bool ComputeMTV(MeshCollider mesh, Vector3 playerHalfExtents, Vector3 playerPos, out Vector3 mtv)
     {
+        using var __ = mtvMarker.Auto();
         mtv = Vector3.zero;
         GJKResult r = Distance(mesh, playerHalfExtents, playerPos);
         if (!r.overlap) return false;
@@ -199,6 +206,7 @@ public class GJKClosest : MonoBehaviour
     // Runs GJK. The final simplex stays in the `simplex` field (needed for EPA when overlap == true).
     GJKResult Distance(MeshCollider mesh, Vector3 he, Vector3 pos)
     {
+        using var _ = distanceMarker.Auto();
         GJKResult r = new GJKResult();
 
         Vector3 dir = mesh.bounds.center - pos;
